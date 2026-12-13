@@ -7,6 +7,7 @@
     "share_month_to_month_antes": 0.5224,
     "share_month_to_month_despues": 0.7502
   },
+  "archivo_produccion": "data\\production\\customer_churn_current.csv",
   "control": {
     "filas_referencia": 4225,
     "filas_actual": 1409,
@@ -148,7 +149,263 @@
     "columnas_analizadas": 19,
     "columnas_con_drift": 0,
     "porcentaje_columnas_con_drift": 0.0,
-    "drift_del_dataset": false
+    "drift_del_dataset": false,
+    "comparativo": {}
+  },
+  "produccion": {
+    "filas_referencia": 4225,
+    "filas_actual": 2500,
+    "columnas": {
+      "MonthlyCharges": {
+        "tipo": "num",
+        "test_estadistico": "Wasserstein distance (normed)",
+        "puntaje": 0.5012,
+        "umbral": 0.1,
+        "drift": true
+      },
+      "TotalCharges": {
+        "tipo": "num",
+        "test_estadistico": "Wasserstein distance (normed)",
+        "puntaje": 0.1635,
+        "umbral": 0.1,
+        "drift": true
+      },
+      "tenure": {
+        "tipo": "num",
+        "test_estadistico": "Wasserstein distance (normed)",
+        "puntaje": 0.4859,
+        "umbral": 0.1,
+        "drift": true
+      },
+      "gender": {
+        "tipo": "cat",
+        "test_estadistico": "Jensen-Shannon distance",
+        "puntaje": 0.0034,
+        "umbral": 0.1,
+        "drift": false
+      },
+      "SeniorCitizen": {
+        "tipo": "cat",
+        "test_estadistico": "Jensen-Shannon distance",
+        "puntaje": 0.0084,
+        "umbral": 0.1,
+        "drift": false
+      },
+      "Partner": {
+        "tipo": "cat",
+        "test_estadistico": "Jensen-Shannon distance",
+        "puntaje": 0.0358,
+        "umbral": 0.1,
+        "drift": false
+      },
+      "Dependents": {
+        "tipo": "cat",
+        "test_estadistico": "Jensen-Shannon distance",
+        "puntaje": 0.0436,
+        "umbral": 0.1,
+        "drift": false
+      },
+      "PhoneService": {
+        "tipo": "cat",
+        "test_estadistico": "Jensen-Shannon distance",
+        "puntaje": 0.0078,
+        "umbral": 0.1,
+        "drift": false
+      },
+      "MultipleLines": {
+        "tipo": "cat",
+        "test_estadistico": "Jensen-Shannon distance",
+        "puntaje": 0.0223,
+        "umbral": 0.1,
+        "drift": false
+      },
+      "InternetService": {
+        "tipo": "cat",
+        "test_estadistico": "Jensen-Shannon distance",
+        "puntaje": 0.1221,
+        "umbral": 0.1,
+        "drift": true
+      },
+      "OnlineSecurity": {
+        "tipo": "cat",
+        "test_estadistico": "Jensen-Shannon distance",
+        "puntaje": 0.1259,
+        "umbral": 0.1,
+        "drift": true
+      },
+      "OnlineBackup": {
+        "tipo": "cat",
+        "test_estadistico": "Jensen-Shannon distance",
+        "puntaje": 0.1061,
+        "umbral": 0.1,
+        "drift": true
+      },
+      "DeviceProtection": {
+        "tipo": "cat",
+        "test_estadistico": "Jensen-Shannon distance",
+        "puntaje": 0.1093,
+        "umbral": 0.1,
+        "drift": true
+      },
+      "TechSupport": {
+        "tipo": "cat",
+        "test_estadistico": "Jensen-Shannon distance",
+        "puntaje": 0.1165,
+        "umbral": 0.1,
+        "drift": true
+      },
+      "StreamingTV": {
+        "tipo": "cat",
+        "test_estadistico": "Jensen-Shannon distance",
+        "puntaje": 0.1261,
+        "umbral": 0.1,
+        "drift": true
+      },
+      "StreamingMovies": {
+        "tipo": "cat",
+        "test_estadistico": "Jensen-Shannon distance",
+        "puntaje": 0.1228,
+        "umbral": 0.1,
+        "drift": true
+      },
+      "Contract": {
+        "tipo": "cat",
+        "test_estadistico": "Jensen-Shannon distance",
+        "puntaje": 0.0975,
+        "umbral": 0.1,
+        "drift": false
+      },
+      "PaperlessBilling": {
+        "tipo": "cat",
+        "test_estadistico": "Jensen-Shannon distance",
+        "puntaje": 0.0593,
+        "umbral": 0.1,
+        "drift": false
+      },
+      "PaymentMethod": {
+        "tipo": "cat",
+        "test_estadistico": "Jensen-Shannon distance",
+        "puntaje": 0.0757,
+        "umbral": 0.1,
+        "drift": false
+      }
+    },
+    "columnas_analizadas": 19,
+    "columnas_con_drift": 10,
+    "porcentaje_columnas_con_drift": 52.6,
+    "drift_del_dataset": true,
+    "comparativo": {
+      "MonthlyCharges": {
+        "media_referencia": 67.71,
+        "media_actual": 80.3
+      },
+      "TotalCharges": {
+        "media_referencia": 2299.75,
+        "media_actual": 2044.25
+      },
+      "tenure": {
+        "media_referencia": 35.29,
+        "media_actual": 26.16
+      },
+      "InternetService": {
+        "DSL": {
+          "referencia": 0.333,
+          "actual": 0.3
+        },
+        "Fiber optic": {
+          "referencia": 0.441,
+          "actual": 0.586
+        },
+        "No": {
+          "referencia": 0.226,
+          "actual": 0.114
+        }
+      },
+      "OnlineSecurity": {
+        "No": {
+          "referencia": 0.444,
+          "actual": 0.599
+        },
+        "No internet service": {
+          "referencia": 0.226,
+          "actual": 0.114
+        },
+        "Yes": {
+          "referencia": 0.329,
+          "actual": 0.287
+        }
+      },
+      "OnlineBackup": {
+        "No": {
+          "referencia": 0.434,
+          "actual": 0.502
+        },
+        "No internet service": {
+          "referencia": 0.226,
+          "actual": 0.114
+        },
+        "Yes": {
+          "referencia": 0.34,
+          "actual": 0.384
+        }
+      },
+      "DeviceProtection": {
+        "No": {
+          "referencia": 0.413,
+          "actual": 0.509
+        },
+        "No internet service": {
+          "referencia": 0.226,
+          "actual": 0.114
+        },
+        "Yes": {
+          "referencia": 0.36,
+          "actual": 0.376
+        }
+      },
+      "TechSupport": {
+        "No": {
+          "referencia": 0.467,
+          "actual": 0.599
+        },
+        "No internet service": {
+          "referencia": 0.226,
+          "actual": 0.114
+        },
+        "Yes": {
+          "referencia": 0.306,
+          "actual": 0.287
+        }
+      },
+      "StreamingTV": {
+        "No": {
+          "referencia": 0.396,
+          "actual": 0.359
+        },
+        "No internet service": {
+          "referencia": 0.226,
+          "actual": 0.114
+        },
+        "Yes": {
+          "referencia": 0.378,
+          "actual": 0.526
+        }
+      },
+      "StreamingMovies": {
+        "No": {
+          "referencia": 0.399,
+          "actual": 0.372
+        },
+        "No internet service": {
+          "referencia": 0.226,
+          "actual": 0.114
+        },
+        "Yes": {
+          "referencia": 0.374,
+          "actual": 0.514
+        }
+      }
+    }
   },
   "simulado": {
     "filas_referencia": 4225,
@@ -291,6 +548,34 @@
     "columnas_analizadas": 19,
     "columnas_con_drift": 4,
     "porcentaje_columnas_con_drift": 21.1,
-    "drift_del_dataset": false
+    "drift_del_dataset": false,
+    "comparativo": {
+      "MonthlyCharges": {
+        "media_referencia": 67.71,
+        "media_actual": 86.16
+      },
+      "TotalCharges": {
+        "media_referencia": 2299.75,
+        "media_actual": 1550.4
+      },
+      "tenure": {
+        "media_referencia": 35.29,
+        "media_actual": 17.61
+      },
+      "Contract": {
+        "Month-to-month": {
+          "referencia": 0.552,
+          "actual": 0.75
+        },
+        "One year": {
+          "referencia": 0.214,
+          "actual": 0.114
+        },
+        "Two year": {
+          "referencia": 0.234,
+          "actual": 0.136
+        }
+      }
+    }
   }
 }

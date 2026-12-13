@@ -1,14 +1,18 @@
 """
-Reporte de drift de datos con Evidently: referencia vs lote de produccion.
+Reporte de drift de datos con Evidently: referencia vs lotes "actuales".
 
-Genera dos reportes (HTML) y un resumen:
-  - drift_control.html:   lote SIN cambios (no deberia detectar drift).
-  - drift_simulado.html:  lote CON cambios controlados en tenure,
-                          MonthlyCharges y Contract (si deberia detectarlo).
-  - resumen.json / resumen.md: columnas con drift, test estadistico,
-                          puntaje y la decision sugerida.
+Genera tres reportes HTML, y un resumen con los tres:
 
-Uso (desde la raiz del proyecto, con el dataset bajado por DVC):
+  - drift_control.html:    filas del dataset historico apartadas y SIN cambios.
+                           No deberia detectar drift (descarta falsas alarmas).
+  - drift_produccion.html: el lote de produccion real del proyecto
+                           (data/production/customer_churn_current.csv).
+                           Es el analisis principal.
+  - drift_simulado.html:   un lote con cambios controlados en tenure,
+                           MonthlyCharges y Contract. Se sabe de antemano que
+                           hay drift: sirve para verificar que el detector anda.
+
+Uso (desde la raiz del proyecto, con el dataset historico bajado por DVC):
 
     pip install -r requirements-drift.txt
     python monitoring/drift/drift_report.py
@@ -67,7 +71,25 @@ def _correr(nombre: str, referencia: pd.DataFrame, actual: pd.DataFrame, salida:
                     "umbral": info["stattest_threshold"],
                     "drift": bool(info["drift_detected"]),
                 }
+    resumen["comparativo"] = _comparativo(referencia, actual, resumen["columnas"])
     return resumen
+
+
+def _comparativo(referencia: pd.DataFrame, actual: pd.DataFrame, columnas: dict) -> dict:
+    """Valores concretos (media o proporciones) de las variables con drift, referencia vs actual."""
+    comp: dict = {}
+    for col, info in columnas.items():
+        if not info["drift"]:
+            continue
+        if info["tipo"] == "num":
+            comp[col] = {"media_referencia": round(float(referencia[col].mean()), 2),
+                         "media_actual": round(float(actual[col].mean()), 2)}
+        else:
+            ref = referencia[col].value_counts(normalize=True).round(3)
+            act = actual[col].value_counts(normalize=True).round(3)
+            comp[col] = {cat: {"referencia": float(ref.get(cat, 0.0)), "actual": float(act.get(cat, 0.0))}
+                         for cat in sorted(set(ref.index) | set(act.index))}
+    return comp
 
 
 def _tabla_md(resumen: dict) -> str:
@@ -81,9 +103,34 @@ def _tabla_md(resumen: dict) -> str:
     return "\n".join(filas)
 
 
+def _comparativo_md(resumen: dict) -> list[str]:
+    if not resumen["comparativo"]:
+        return []
+    out = ["", "Valores concretos de las variables con drift (referencia vs actual):", ""]
+    for col, v in resumen["comparativo"].items():
+        if "media_referencia" in v:
+            out.append(f"- `{col}`: media {v['media_referencia']} -> {v['media_actual']}")
+        else:
+            partes = ", ".join(f"{c} {d['referencia']:.1%} -> {d['actual']:.1%}" for c, d in v.items())
+            out.append(f"- `{col}`: {partes}")
+    return out
+
+
+def _seccion_md(titulo: str, descripcion: str, resumen: dict) -> list[str]:
+    return [
+        f"## {titulo}", "", descripcion, "",
+        f"Filas del lote: {resumen['filas_actual']}. Columnas con drift: {resumen['columnas_con_drift']} de "
+        f"{resumen['columnas_analizadas']} ({resumen['porcentaje_columnas_con_drift']} %). "
+        f"Drift del dataset: {'SI' if resumen['drift_del_dataset'] else 'no'}.",
+        "", _tabla_md(resumen), *_comparativo_md(resumen), "",
+    ]
+
+
 def main() -> None:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("--input", default="data/raw/customer_churn_historical.csv")
+    p.add_argument("--input", default="data/raw/customer_churn_historical.csv", help="dataset historico (referencia)")
+    p.add_argument("--produccion", default="data/production/customer_churn_current.csv",
+                   help="lote de produccion real; si no existe, se omite ese reporte")
     p.add_argument("--output", default="reports/drift")
     p.add_argument("--seed", type=int, default=42)
     a = p.parse_args()
@@ -92,49 +139,41 @@ def main() -> None:
     salida.mkdir(parents=True, exist_ok=True)
 
     datos = preparar(pd.read_csv(a.input))
-    referencia, control, base_prod = dividir(datos, seed=a.seed)
-    produccion, parametros = simular_drift(base_prod, seed=a.seed)
+    referencia, control, base_sim = dividir(datos, seed=a.seed)
+    simulado, parametros = simular_drift(base_sim, seed=a.seed)
 
-    res_control = _correr("drift_control", referencia, control, salida)
-    res_sim = _correr("drift_simulado", referencia, produccion, salida)
+    resumen: dict = {"parametros_simulacion": parametros, "archivo_produccion": None}
+    resumen["control"] = _correr("drift_control", referencia, control, salida)
 
-    resumen = {"parametros_simulacion": parametros, "control": res_control, "simulado": res_sim}
+    ruta_prod = Path(a.produccion)
+    if ruta_prod.exists():
+        resumen["archivo_produccion"] = str(ruta_prod)
+        resumen["produccion"] = _correr("drift_produccion", referencia, preparar(pd.read_csv(ruta_prod)), salida)
+    else:
+        print(f"AVISO: no se encontro {ruta_prod}; se omite el reporte de produccion real.")
+    resumen["simulado"] = _correr("drift_simulado", referencia, simulado, salida)
+
     (salida / "resumen.json").write_text(json.dumps(resumen, indent=2, ensure_ascii=False), encoding="utf-8")
 
     md = [
-        "# Resumen del reporte de drift",
-        "",
-        f"Referencia: {res_sim['filas_referencia']} filas. Lote de produccion simulado: {res_sim['filas_actual']} filas.",
-        "",
-        "## Cambios aplicados al lote simulado",
-        "",
-        f"- `tenure` multiplicado por {parametros['factor_tenure']}.",
-        f"- `MonthlyCharges` multiplicado por {parametros['factor_cargos_mensuales']}.",
-        f"- Contratos `Month-to-month`: de {parametros['share_month_to_month_antes']:.0%} a "
-        f"{parametros['share_month_to_month_despues']:.0%}.",
-        "- `TotalCharges` recalculado como `tenure * MonthlyCharges`.",
-        "",
-        "## Lote de control (sin cambios)",
-        "",
-        f"Columnas con drift: {res_control['columnas_con_drift']} de {res_control['columnas_analizadas']} "
-        f"({res_control['porcentaje_columnas_con_drift']} %). Drift del dataset: "
-        f"{'SI' if res_control['drift_del_dataset'] else 'no'}.",
-        "",
-        _tabla_md(res_control),
-        "",
-        "## Lote simulado (con cambios)",
-        "",
-        f"Columnas con drift: {res_sim['columnas_con_drift']} de {res_sim['columnas_analizadas']} "
-        f"({res_sim['porcentaje_columnas_con_drift']} %). Drift del dataset: "
-        f"{'SI' if res_sim['drift_del_dataset'] else 'no'}.",
-        "",
-        _tabla_md(res_sim),
-        "",
-        "## Decision sugerida",
-        "",
-        "El script solo informa: no reentrena ni reemplaza el modelo. Ver `docs/drift.md`.",
-        "",
+        "# Resumen del reporte de drift", "",
+        f"Referencia: {resumen['control']['filas_referencia']} filas del dataset historico (semilla {a.seed}).", "",
     ]
+    md += _seccion_md("Lote de control (sin cambios)",
+                      "Filas del historico apartadas, sin modificar. No deberia haber drift.", resumen["control"])
+    if "produccion" in resumen:
+        md += _seccion_md("Lote de produccion real",
+                          f"Archivo `{resumen['archivo_produccion']}`. Es el analisis principal.", resumen["produccion"])
+    md += _seccion_md(
+        "Lote simulado (cambios controlados)",
+        f"`tenure` x{parametros['factor_tenure']}, `MonthlyCharges` x{parametros['factor_cargos_mensuales']}, "
+        f"contratos `Month-to-month` de {parametros['share_month_to_month_antes']:.0%} a "
+        f"{parametros['share_month_to_month_despues']:.0%}, `TotalCharges` recalculado. "
+        "Se sabe de antemano que hay drift: verifica que el detector funciona.",
+        resumen["simulado"],
+    )
+    md += ["## Decision sugerida", "",
+           "El script solo informa: no reentrena ni reemplaza el modelo. Ver `docs/drift.md`.", ""]
     (salida / "resumen.md").write_text("\n".join(md), encoding="utf-8")
 
     print("\n".join(md))
