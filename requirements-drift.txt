@@ -1,0 +1,4 @@
+# Dependencias para generar el reporte de drift (monitoring/drift/drift_report.py).
+# Se instalan ADEMAS de las de requirements.txt, en el mismo entorno; no van
+# en la imagen Docker de la API ni son necesarias para correr los tests.
+evidently==0.4.40
