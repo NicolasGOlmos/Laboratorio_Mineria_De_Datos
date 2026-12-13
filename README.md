@@ -1,435 +1,263 @@
-# Analisis de Customer Churn
+# Customer Churn: de los datos al servicio en producción
 
-En este proyecto vamos a armar un servicio de ML para detectar los clientes que estan
-en riesgo de darse de baja del servicio de una empresa de telecomunicaciones.
-Para ello vamos a utilizar datos historicos, los servicios contratados,
-antiguedad y las formas de pago.
-
-Como primera instancia vamos a comenzar haciendo el analisis de los datos,
-luego vamos a entrenar diferentes modelos, los vamos a comparar y registrarlos
-en el Model Registry. 
-
-
-## El problema que tratamos de solventar.
-
-Tenemos una clasificacion binaria supervsida, donde tenemos como variable predictora 
-a "Churn" (Yes/No). El modelo debera devolver la probalidad que el cliente abandone el servicio,
-para esto vamos a utilizar una salida derivada en LOW, MEDIUM, HIGH.
-
-Viendo los resultados de los testeos que hicimos vamos a priorizar la metrica "RECALL" de la clase 
-Churn=1. Ya que lo prioritario de solventar son los falsos negativos, porque si la empresa no
-realiza algun accion para retener al cliente que ya tenia pensando irse es muy malo para el negocio.
-En cambio si la empresa llama a un cliente por un falso positivo es mucho mas barato, solamente se
-gasta en el costo de hacer llamada, ya que el cliente pensaba quedarse igualmente.
-
-
-
-## Organizacion del repositorio.
+Proyecto de MLOps para una empresa de telecomunicaciones: un modelo que estima
+la probabilidad de que un cliente se dé de baja, servido como API REST, con
+pipeline de CI/CD, despliegue en un servidor Linux, monitoreo del servicio y
+control de drift de los datos.
 
 ```
-Analisis_customer_churn/
-├── data/
-│   ├── raw/                  # dataset histórico, tal como vino (versionado con DVC)
-│   └── processed/            # train.csv / test.csv, generados por el split
-├── notebooks/
-│   └── Analisis_Exploratorio.ipynb   # EDA, solo para explorar, no es código productivo
-├── src/
-│   ├── data/                 # cargar y particionar los datos
-│   ├── features/             # el pipeline de preprocesamiento
-│   ├── training/             # entrenar, comparar y registrar modelos
-│   ├── evaluation/           # cálculo de métricas
-│   └── inference/            # (para la próxima etapa: el servicio de predicción)
-├── tests/                    # pytest: datos, preprocesamiento, métricas
-├── models/                   # acá cae el resumen de resultados de cada corrida
-├── app/                      # (próxima etapa: FastAPI)
-├── monitoring/               # (próxima etapa: drift, Evidently)
-├── requirements.txt
-├── pytest.ini
-├── README.md
-├── SETUP_GIT_DVC.md
-└── .vscode/settings.json
+git push → GitHub Actions → pytest → docker build → GHCR → docker pull
+         → servidor Linux → docker compose up -d → API + Prometheus + Grafana
 ```
 
-## El dataset
+**Qué hay en este repositorio**
 
-Partimos de `data/raw/customer_churn_historical.csv`: 7.043 clientes,
-21 columnas. Un par de cosas a tener en cuenta:
+| Etapa | Contenido | Tag |
+|---|---|---|
+| 1 | EDA, pipeline de preprocesamiento, entrenamiento y comparación de modelos, DVC + DagsHub, MLflow Model Registry | `entrega-1` |
+| 2 | API con FastAPI + Pydantic, tests, Docker y Docker Compose | `entrega-2` |
+| Final | CI/CD, GHCR, despliegue en Linux, logs estructurados, métricas, drift, runbook | `entrega-final`, release `v1.0.0` |
 
-- `customerID` es solo un identificador, así que lo sacamos de las
-  features a propósito — no le sirve al modelo para predecir nada.
-- `TotalCharges` tiene 26 valores vacíos que vienen así en el dataset
-  original. No los tocamos al cargar los datos: se resuelven recién
-  en el pipeline de preprocesamiento, imputándolos por la mediana.
+## Índice
 
-## Cómo correr todo esto en tu máquina
+1. [El problema](#1-el-problema)
+2. [El dataset](#2-el-dataset)
+3. [Estructura del repositorio](#3-estructura-del-repositorio)
+4. [Modelos, entrenamiento y MLflow/DagsHub](#4-modelos-entrenamiento-y-mlflowdagshub)
+5. [Tests](#5-tests)
+6. [La API: `/health`, `/predict` y `/metrics`](#6-la-api-health-predict-y-metrics)
+7. [Docker y Docker Compose](#7-docker-y-docker-compose)
+8. [CI/CD con GitHub Actions y GHCR](#8-cicd-con-github-actions-y-ghcr)
+9. [Despliegue en un servidor Linux](#9-despliegue-en-un-servidor-linux)
+10. [Observabilidad: logs, health y métricas](#10-observabilidad-logs-health-y-métricas)
+11. [Monitoreo de drift](#11-monitoreo-de-drift)
+12. [Trazabilidad de punta a punta](#12-trazabilidad-de-punta-a-punta)
+13. [Decisiones de diseño](#13-decisiones-de-diseño)
+14. [Limitaciones conocidas](#14-limitaciones-conocidas)
+15. [Por si algo no anda](#15-por-si-algo-no-anda)
+16. [Evidencias, documentación y entregas](#16-evidencias-documentación-y-entregas)
 
-### 1. Instalar dependencias
+---
+
+## 1. El problema
+
+Es una clasificación binaria supervisada: la variable a predecir es `Churn`
+(Yes/No). El modelo devuelve la **probabilidad** de que el cliente abandone el
+servicio, y de ella se derivan una clase (`CHURN`/`NO_CHURN`) y un nivel de
+riesgo (`LOW`, `MEDIUM`, `HIGH`).
+
+La métrica prioritaria es el **recall de la clase Churn**. Lo más caro para el
+negocio son los falsos negativos: si la empresa no actúa sobre un cliente que ya
+pensaba irse, lo pierde. Un falso positivo, en cambio, cuesta poco (una llamada
+de retención a alguien que se iba a quedar igual).
+
+## 2. El dataset
+
+| Archivo | Qué es |
+|---|---|
+| `data/raw/customer_churn_historical.csv` | Histórico: 7.043 clientes, 21 columnas, con `Churn`. **Versionado con DVC** (en Git solo está el puntero `.dvc`; el contenido vive en DagsHub). |
+| `data/production/customer_churn_current.csv` | Lote de "producción": 2.500 clientes, sin `Churn`. Provisto por la cátedra; se usa para el análisis de drift. |
+| `data/scoring/scoring_batch.csv` | Lote de 100 clientes sin etiqueta, con las mismas columnas que recibe la API. Provisto por la cátedra. |
+
+Cosas a tener en cuenta del histórico:
+
+- `customerID` es solo un identificador: se saca de las features a propósito.
+- `TotalCharges` tiene 26 valores vacíos en el original. No se tocan al cargar:
+  se imputan por la mediana dentro del pipeline de preprocesamiento.
+- `SeniorCitizen` (0/1) se trata como **categórica**: entre esos valores no hay
+  una relación de orden que tenga sentido.
+
+## 3. Estructura del repositorio
+
+```
+.
+├── .github/workflows/ci-cd.yml   # pipeline: tests → build → GHCR → release
+├── app/                          # la API
+│   ├── main.py                   #   endpoints, middleware de trazabilidad
+│   ├── schemas.py                #   contratos de entrada/salida (Pydantic)
+│   ├── model_loader.py           #   carga el modelo desde el Model Registry
+│   ├── risk.py                   #   probabilidad → LOW / MEDIUM / HIGH
+│   ├── logging_config.py         #   logs JSON estructurados
+│   └── metrics.py                #   métricas Prometheus
+├── src/                          # etapa 1: datos, features, entrenamiento
+│   ├── data/                     #   carga y split
+│   ├── features/                 #   pipeline de preprocesamiento
+│   ├── training/                 #   train.py, register_model.py
+│   └── evaluation/               #   métricas
+├── monitoring/
+│   ├── prometheus.yml, alerts.yml
+│   ├── grafana/                  #   datasource y dashboard provisionados
+│   └── drift/                    #   reporte de drift con Evidently
+├── tests/                        # pytest (63 tests)
+├── docs/                         # despliegue, runbook, observabilidad, drift, evidencias
+├── reports/drift/                # reportes HTML de Evidently + resumen
+├── data/                         # raw (DVC), production, scoring
+├── notebooks/Analisis_Exploratorio.ipynb
+├── Dockerfile, docker-compose.yml
+├── requirements.txt              # entrenamiento (etapa 1)
+├── requirements-api.txt          # lo que va en la imagen de la API
+├── requirements-test.txt         # api + herramientas de test
+├── requirements-drift.txt        # Evidently
+└── .env.example                  # plantilla de variables (sin secretos)
+```
+
+## 4. Modelos, entrenamiento y MLflow/DagsHub
+
+Requisitos: Python 3.11, 3.12 o 3.13 (no 3.14: `pyarrow` todavía no tiene binarios), Git y Docker.
+
+### Preparar el entorno y traer los datos
 
 ```bash
 git clone https://github.com/NicolasGOlmos/Laboratorio_Mineria_De_Datos.git
-cd Analisis_customer_churn
+cd Laboratorio_Mineria_De_Datos
 python -m venv .venv
 source .venv/bin/activate          # en Windows: .venv\Scripts\Activate.ps1
 pip install -r requirements.txt
+pip install -r requirements-test.txt
 ```
 
-### 2. Traer los datos (DVC)
+El dataset histórico está en DVC. Para bajarlo hay que configurar una vez las
+credenciales del remote de DagsHub (el token se guarda en la configuración
+**local** de DVC, nunca en el repo):
 
 ```bash
+dvc remote modify origin --local auth basic
+dvc remote modify origin --local user <usuario_dagshub>
+dvc remote modify origin --local password <token_dagshub>
 dvc pull
 ```
 
-Esto baja `customer_churn_historical.csv` desde el remote de DagsHub
-(los comandos de conexión están en `SETUP_GIT_DVC.md`).
+(Cómo se versionó originalmente: `dvc add data/raw/customer_churn_historical.csv`,
+commit del `.dvc` y `dvc push`. El `.csv` no se sube a Git.)
 
-### 3. Generar el split de entrenamiento y prueba
+### Split, entrenamiento y comparación
 
 ```bash
-python -m src.data.split_data
+python -m src.data.split_data        # 80/20, seed=42, estratificado por Churn
 ```
 
-La función que hace esto es `dividir_en_entrenamiento_y_prueba()`,
-adentro de `src/data/split_data.py`. Divide 80/20, siempre con
-`seed=42` y estratificando por `Churn`, así que correrlo dos veces te
-da exactamente el mismo resultado — esto está comprobado en
-`tests/test_data.py`.
+El split es reproducible (misma semilla, mismo resultado), y está verificado en
+`tests/test_data.py`. Para entrenar hay que apuntar a MLflow en DagsHub:
 
-### 4. Entrenar y comparar los modelos
-
-**En PowerShell (Windows):**
 ```powershell
-$env:MLFLOW_TRACKING_URI="https://dagshub.com/nicolas.olmos/Laboratorio_Mineria_De_Datos.git.mlflow"
+# PowerShell
+$env:MLFLOW_TRACKING_URI="https://dagshub.com/<usuario>/<repo>.mlflow"
 $env:MLFLOW_TRACKING_USERNAME="<usuario_dagshub>"
 $env:MLFLOW_TRACKING_PASSWORD="<token_dagshub>"
-
 python -m src.training.train
 ```
 
-**En Mac/Linux/Git Bash:**
 ```bash
-export MLFLOW_TRACKING_URI="https://dagshub.com/nicolas.olmos/Laboratorio_Mineria_De_Datos.git.mlflow"
+# bash
+export MLFLOW_TRACKING_URI="https://dagshub.com/<usuario>/<repo>.mlflow"
 export MLFLOW_TRACKING_USERNAME="<usuario_dagshub>"
 export MLFLOW_TRACKING_PASSWORD="<token_dagshub>"
-
 python -m src.training.train
 ```
 
-Estas variables **no persisten** entre sesiones de terminal — si
-cerrás y abrís VS Code, hay que volver a exportarlas antes de entrenar
-o registrar el modelo.
+Esas variables no persisten entre sesiones de terminal. Se entrenan 6 configuraciones, cada
+una logueada en MLflow con parámetros, métricas (`accuracy`, `precision`,
+`recall`, `f1`, `roc_auc`) y el pipeline completo (preprocesamiento + modelo)
+como artefacto.
 
-Esto corre `entrenar_y_comparar_modelos()`, que prueba 6
-configuraciones distintas — no elegidas al azar, sino pensadas para
-cubrir un rango razonable de opciones:
+### Resultados (conjunto de prueba)
 
-| Run                 | Familia | Configuración                                                        |
-|---------------------|---------|----------------------------------------------------------------------|
-| `baseline-dummy`    | Baseline| `DummyClassifier(strategy="stratified")`                             |
-| `logreg-l2-balanced`| Lineal  | `LogisticRegression(C=1.0, class_weight="balanced")`                 |
-| `logreg-l2-C0.1`    | Lineal  | `LogisticRegression(C=0.1, class_weight="balanced")`                 |
-| `rf-100-depth6`     | Árbol   | `RandomForest(n_estimators=100, max_depth=6)`                        |
-| `rf-300-depth10`    | Árbol   | `RandomForest(n_estimators=300, max_depth=10)`                       |
-| `rf-300-depth-none` | Árbol   | `RandomForest(n_estimators=300, max_depth=None, min_samples_leaf=5)` |
+| Run | Familia | accuracy | precision | recall | f1 | roc_auc |
+|---|---|---|---|---|---|---|
+| `baseline-dummy` | baseline | 0.6217 | 0.2853 | 0.2876 | 0.2865 | 0.5146 |
+| `logreg-l2-balanced` | lineal | 0.7211 | 0.4812 | 0.7231 | 0.5779 | 0.8117 |
+| `logreg-l2-C0.1` | lineal | 0.7211 | 0.4812 | 0.7231 | 0.5779 | 0.8119 |
+| **`rf-100-depth6`** | **árbol** | **0.7232** | **0.4842** | **0.7419** | **0.5860** | 0.8011 |
+| `rf-300-depth10` | árbol | 0.7573 | 0.5352 | 0.6129 | 0.5714 | 0.8052 |
+| `rf-300-depth-none` | árbol | 0.7544 | 0.5295 | 0.6263 | 0.5739 | 0.8034 |
 
-Cada run queda logueado en MLflow con sus parámetros, sus métricas
-(`accuracy`, `precision`, `recall`, `f1`, `roc_auc`) y el pipeline
-completo (preprocesamiento + modelo) como artefacto descargable.
+### Modelo elegido
 
-### 5. Los resultados que nos dio (test set)
+**`rf-100-depth6`**: `RandomForestClassifier(n_estimators=100, max_depth=6, class_weight="balanced")`.
+Tiene el **mayor recall** (0.7419), que es la métrica prioritaria, y además el
+F1 más alto; su ROC-AUC está a la par del resto. Los Random Forest de 300
+árboles ganan en accuracy y precision pero pierden recall, y ese intercambio no
+conviene a este caso de negocio. Todos los modelos superan ampliamente al
+baseline (recall 0.29 → 0.74), así que las variables sí tienen poder predictivo.
 
-| run_name           | family   | accuracy   | precision  | recall     | f1         | roc_auc|
-|--------------------|----------|------------|------------|------------|------------|--------|
-| baseline-dummy     | baseline | 0.6217     | 0.2853     | 0.2876     | 0.2865     | 0.5146 |
-| logreg-l2-balanced | linear   | 0.7211     | 0.4812     | 0.7231     | 0.5779     | 0.8117 |
-| logreg-l2-C0.1     | linear   | 0.7211     | 0.4812     | 0.7231     | 0.5779     | 0.8119 |
-| **rf-100-depth6**  | **tree** | **0.7232** | **0.4842** | **0.7419** | **0.5860** | 0.8011 |
-| rf-300-depth10     | tree     | 0.7573     | 0.5352     | 0.6129     | 0.5714     | 0.8052 |
-| rf-300-depth-none  | tree     | 0.7544     | 0.5295     | 0.6263     | 0.5739     | 0.8034 |
-
-### 6. Qué modelo elegimos y por qué
-
-Nos quedamos con **`rf-100-depth6`**:
-`RandomForestClassifier(n_estimators=100, max_depth=6, class_weight="balanced")`.
-
-Es el que saca **mayor Recall** de todos (0.7419), que es justo la
-métrica que definimos como prioridad. Su ROC-AUC (0.8011) está a la
-par del resto, y de hecho tiene el F1 más alto de la tabla. Los
-RandomForest con 300 árboles logran mejor accuracy y precision, pero
-a costa de perder recall — y ese trade-off no nos conviene para este
-caso de negocio: preferimos detectar más churners reales, aunque eso
-signifique contactar de más a algunos que en realidad no se iban a ir.
-
-Un dato que vale la pena remarcar: **todos** los modelos entrenados
-superan ampliamente al baseline (recall pasa de 0.29 a 0.74), así que
-las variables del dataset sí tienen poder predictivo real sobre el
-churn — no es ruido.
-
-### 7. Registrar el modelo ganador
+### Registrar el modelo
 
 ```bash
 python -m src.training.register_model --run-id <RUN_ID_DE_rf-100-depth6>
 ```
 
-Esto ejecuta `registrar_modelo_ganador()`, que registra el modelo
-como `customer-churn-classifier` en el Model Registry de MLflow, y le
-deja tags (`source_run_id`, `source_experiment_id`) para poder
-reconstruir después exactamente de qué run salió, sin tener que
-adivinar nada.
-**Nota sobre la versión de MLflow**: usamos `mlflow==2.16.2` a
-propósito (fijado en `requirements.txt`), no la 3.x. El servidor de
-MLflow que expone DagsHub todavía no soporta bien el mecanismo nuevo
-de "Logged Models" que trae MLflow 3.x, y el registro del modelo
-falla con `MlflowException: Unable to find a logged model...` si se
-usa esa versión. Por la misma razón, en `train.py` el modelo se
-loguea con `artifact_path="model"` (el esquema clásico), no con el
-parámetro `name="model"` que usa la sintaxis nueva.
+Registra el modelo como **`customer-churn-classifier`** en el Model Registry de
+MLflow (DagsHub), con los tags `source_run_id` y `source_experiment_id` para
+reconstruir de qué run salió. Los experimentos se ven en
+`https://dagshub.com/<usuario>/<repo>.mlflow`.
 
+> **Versión de MLflow.** Se usa `mlflow==2.16.2` a propósito (fijada en
+> `requirements.txt`): el servidor MLflow de DagsHub todavía no soporta bien el
+> mecanismo de "Logged Models" de MLflow 3.x. Por eso `train.py` loguea el
+> modelo con `artifact_path="model"`. La API usa `mlflow-skinny==2.16.2`.
 
-### 8. Correr los tests
+## 5. Tests
 
 ```bash
-pytest tests/ -v
+python -m pytest tests/ -q -W ignore
 ```
 
-Tenemos 12 tests que cubren: que el split sea reproducible, que
-mantenga la proporción real de churn, que no haya clientes repetidos
-entre train y test, que el preprocesamiento no deje pasar valores
-faltantes, que transforme igual en entrenamiento y en inferencia, y
-que las métricas detecten bien un falso negativo.
+Son **63 tests**. Cubren: split reproducible y sin fuga entre train y test,
+preprocesamiento, métricas, contrato y validación de la API, umbrales de riesgo,
+carga del modelo (con y sin modelo disponible), logs y `request_id`, `/metrics`,
+y la simulación de drift.
 
-## Versionar los datos con DVC + DagsHub
+- Los tests de la API **no necesitan internet ni credenciales**: entrenan un
+  modelo chico, lo registran en un MLflow local (sqlite, en carpeta temporal) y
+  la API lo carga de ahí igual que de DagsHub.
+- **10 tests de la etapa 1 necesitan el dataset**: hay que correr `dvc pull`
+  antes (el CI lo hace).
+- Una condición del pipeline: **si los tests fallan, no se construye ni se
+  publica ninguna imagen**.
 
-```bash
-dvc init
+## 6. La API: `/health`, `/predict` y `/metrics`
 
-dvc remote add origin https://dagshub.com/<usuario>/<repo>.dvc
-dvc remote modify origin --local auth basic
-dvc remote modify origin --local user <usuario_dagshub>
-dvc remote modify origin --local password <token_dagshub>
+Servicio FastAPI. Documentación interactiva (Swagger) en `/docs`.
 
-dvc add data/raw/customer_churn_historical.csv
-git add data/raw/customer_churn_historical.csv.dvc data/raw/.gitignore
-git commit -m "data: versionar dataset historico con DVC"
+### `GET /health` (readiness)
 
-dvc push
-```
-
-El `.csv` en sí **no se sube a Git** — solo el archivo `.dvc`, que es
-un puntero chiquito de texto. El contenido real del dataset vive en
-DagsHub.
-
-## Cómo ver los experimentos en DagsHub
-
-Con las variables de entorno de la sección 4 configuradas, todos los
-runs, parámetros, métricas y el modelo registrado quedan visibles acá:
-
-```
-https://dagshub.com/<usuario>/<repo>.mlflow
-```
-
-## Trazabilidad: cómo reconstruir de dónde salió un modelo
-
-1. El modelo en el Model Registry tiene el tag `source_run_id`, que
-   apunta al Run exacto de MLflow que lo generó.
-2. Ese Run tiene logueados los parámetros del modelo y del split
-   (`seed`, `n_train`, `n_test`).
-3. El dataset que se usó está versionado en DVC — el commit de Git
-   asociado al `.dvc` identifica exactamente qué versión de los datos
-   se usó para entrenar.
-4. El código que generó el Run es el del commit de Git correspondiente
-   (usamos el tag `entrega-1` sobre el commit exacto que presentamos).
-
-## Algunas decisiones que tomamos (y por qué)
-
-- Tratamos `SeniorCitizen` (que es 0/1) como variable **categórica**,
-  no numérica, porque no hay una relación de orden real entre esos
-  valores — no tiene sentido decir que "1 es más" que "0".
-- El `StandardScaler` solo tiene efecto real en el modelo lineal, pero
-  lo aplicamos igual a todos los modelos para no duplicar lógica de
-  preprocesamiento (un pipeline único para todo, en vez de uno por
-  modelo).
-- El threshold de decisión (por ahora el 0.5 que usa `.predict()` por
-  defecto) todavía no lo ajustamos — eso lo vamos a definir en la
-  etapa de serving, junto con los umbrales de LOW/MEDIUM/HIGH.
-- Las carpetas `src/inference/`, `app/` y `monitoring/` están vacías
-  a propósito: son el lugar donde va a vivir el código de las próximas
-  etapas (servicio con FastAPI y monitoreo de drift), pero no forman
-  parte de esta entrega.
-
-## Por si algo no anda
-
-- **`ModuleNotFoundError: No module named 'src'`**: te falta correr
-  el módulo desde la raíz del proyecto con `python -m`, no entrando a
-  la carpeta y ejecutando el archivo directo.
-- **Pylance marca el import en rojo pero el código corre bien**: es
-  solo el linter de VS Code, ya está resuelto con
-  `.vscode/settings.json` (`python.analysis.extraPaths`).
-- **`pytest` no encuentra los tests o tira `ModuleNotFoundError`**:
-  fijate que `pytest.ini` tenga la línea `pythonpath = .` — sin eso,
-  corriendo `pytest` directo (no `python -m pytest`) el proyecto no
-  queda en el path de búsqueda de Python.
-- **`pip install -r requirements.txt` falla compilando `pyarrow`**:
-  estás en Python 3.14 (demasiado nueva). Usá 3.11, 3.12 o 3.13.
-- **`pip install` falla con un conflicto entre `mlflow` y `numpy`**:
-  puede pasar en Python 3.13 si la versión de `numpy` que se
-  intenta instalar es previa a que numpy soportara esa versión de
-  Python. Con las versiones ya fijadas en este `requirements.txt` no
-  debería pasar, pero si aparece, la solución más simple es recrear el
-  entorno virtual con Python 3.12 en vez de 3.13.
-- **`ImportError: cannot import name '...' from '...'`**: significa
-  que el nombre de una función cambió en un archivo pero no se
-  actualizó en el archivo que la importa (o viceversa). Comparar el
-  nombre exacto de la función en ambos archivos y corregir el que
-  esté desactualizado.
-- **`MlflowException: Unable to find a logged model with artifact_path
-  model under run ...`** al correr `register_model`: es la versión de
-  MLflow. Confirmá que `requirements.txt` tenga `mlflow==2.16.2` (no
-  3.x) y que `train.py` use `artifact_path="model"` en el
-  `log_model()` — después hay que volver a entrenar (los runs viejos,
-  logueados con la versión incorrecta, no se pueden registrar).
-- **Variables de entorno de MLflow "se olvidan"**: no persisten entre
-  sesiones de terminal. Si cerraste y abriste VS Code, hay que
-  volver a exportarlas antes de entrenar o registrar
-
-  ---
-
-
-# Etapa 2: API de inferencia
-
-En la etapa 1 dejamos un modelo registrado en MLflow (`customer-churn-classifier`).
-En esta etapa lo convertimos en una API REST que recibe los datos de un
-cliente y responde la probabilidad, el nivel de riesgo y si es probable que se vaya (churn), 
-todo corriendo dentro de Docker.
-
-
-## Qué hay de nuevo en el repo
-
-```
-app/
-  main.py            -> la API: GET /health y POST /predict
-  schemas.py         -> contratos de entrada y salida (Pydantic)
-  model_loader.py    -> trae el modelo desde el Model Registry de MLflow
-  risk.py            -> traduce la probabilidad a LOW / MEDIUM / HIGH
-tests/
-  conftest.py        -> arma un modelo de prueba en un MLflow local
-  test_api.py        -> tests de /health, /predict y entradas invalidas
-  test_model_loader.py -> carga del modelo y comportamiento si no esta disponible
-  test_risk.py       -> limites de los niveles de riesgo
-Dockerfile
-docker-compose.yml
-.dockerignore
-.env.example         -> plantilla de variables de entorno (sin secretos)
-requirements-api.txt -> dependencias de produccion (lo que va en la imagen)
-requirements-test.txt-> lo anterior + herramientas para testear
-```
-
-## Cómo correrlo de cero
-
-Necesitás Python 3.12, Git y Docker Desktop.
-
-**1. Clonar e instalar**
-
-```bash
-git clone https://github.com/NicolasGOlmos/Laboratorio_Mineria_De_Datos.git
-cd <repo>
-python -m venv .venv
-# Windows (PowerShell): .venv\Scripts\Activate.ps1
-# Linux/Mac:            source .venv/bin/activate
-pip install -r requirements-test.txt
-pip install -r requirements.txt
-configurar las credenciales de DagsHub (ver sección de DVC de la etapa 1)
-dvc pull
-```
-
-**2. Correr los tests**
-
-```bash
-pytest tests/ -v
-```
-
-Los tests de la API no necesitan internet ni credenciales: entrenan un modelo
-chiquito, lo registran en un MLflow local (sqlite, en una carpeta temporal) y la API
-lo carga de ahi, igual que haria con DagsHub.
-
-**3. Configurar las credenciales**
-
-```bash
-cp .env.example .env        # en PowerShell: copy .env.example .env
-```
-
-Abrí `.env` y completá tu usuario y token de DagsHub. Ese archivo está en el
-`.gitignore` y en el `.dockerignore`: nunca se sube al repo ni entra a la imagen.
-
-| Variable | Qué es |
-|---|---|
-| `MLFLOW_TRACKING_URI` | URL del MLflow de DagsHub (`https://dagshub.com/<usuario>/<repo>.mlflow`) |
-| `MLFLOW_TRACKING_USERNAME` | Tu usuario de DagsHub |
-| `MLFLOW_TRACKING_PASSWORD` | Tu token de DagsHub (no la contraseña) |
-| `MODEL_NAME` | Nombre del modelo registrado (`customer-churn-classifier`) |
-| `MODEL_VERSION` | Opcional. Si va vacío, se usa la última versión registrada |
-| `HOST_PORT` | Opcional. Puerto de tu máquina donde se publica la API (por defecto 8000) |
-
-**4. Construir la imagen y levantar el servicio**
-
-```bash
-docker build -t customer-churn-api:latest .
-docker compose up --build
-```
-
-Cuando todo salió bien, el log muestra:
-
-```
-Modelo cargado: customer-churn-classifier v1
-Application startup complete.
-```
-
-Para apagarlo: `Ctrl+C` y después `docker compose down`.
-
-**5. Probar la API**
-
-- Documentación interactiva (Swagger): http://localhost:8000/docs
-- Estado del servicio: http://localhost:8000/health
-
-```bash
-curl http://localhost:8000/health
-```
-
-```json
-{"status": "ok", "model_name": "customer-churn-classifier", "model_version": "1"}
-```
-
-Para predecir, guardá un cliente en `cliente.json`:
+Responde **200** solo si el servicio puede predecir, y **503** si no tiene
+modelo cargado. Es lo que consulta el healthcheck de Docker, por eso un servicio
+sin modelo queda marcado `unhealthy`.
 
 ```json
 {
-  "customerID": "7590-VHVEG",
-  "gender": "Female",
-  "SeniorCitizen": 0,
-  "Partner": "Yes",
-  "Dependents": "No",
-  "tenure": 1,
-  "PhoneService": "No",
-  "MultipleLines": "No phone service",
-  "InternetService": "DSL",
-  "OnlineSecurity": "No",
-  "OnlineBackup": "Yes",
-  "DeviceProtection": "No",
-  "TechSupport": "No",
-  "StreamingTV": "No",
-  "StreamingMovies": "No",
-  "Contract": "Month-to-month",
-  "PaperlessBilling": "Yes",
-  "PaymentMethod": "Electronic check",
-  "MonthlyCharges": 29.85,
-  "TotalCharges": 29.85
+  "status": "ok",
+  "model_name": "customer-churn-classifier",
+  "model_version": "1",
+  "run_id": "03346ceea2b64e2d9b73fb37df5e18a1",
+  "git_commit": "d9960bd",
+  "dataset_version": "178571792c566f067e3d16b5fb913026"
 }
 ```
 
-y mandalo:
+Con el modelo caído devuelve `503` y `"status": "degraded"`.
+
+### `POST /predict`
+
+Recibe las características de **un** cliente (ver `app/schemas.py`):
+
+```json
+{
+  "customerID": "7590-VHVEG", "gender": "Female", "SeniorCitizen": 0,
+  "Partner": "Yes", "Dependents": "No", "tenure": 1,
+  "PhoneService": "No", "MultipleLines": "No phone service",
+  "InternetService": "DSL", "OnlineSecurity": "No", "OnlineBackup": "Yes",
+  "DeviceProtection": "No", "TechSupport": "No", "StreamingTV": "No",
+  "StreamingMovies": "No", "Contract": "Month-to-month",
+  "PaperlessBilling": "Yes", "PaymentMethod": "Electronic check",
+  "MonthlyCharges": 29.85, "TotalCharges": 29.85
+}
+```
 
 ```bash
 curl -X POST http://localhost:8000/predict -H "Content-Type: application/json" -d @cliente.json
-# Windows PowerShell: curl.exe -X POST http://localhost:8000/predict -H "Content-Type: application/json" -d "@cliente.json"
+# PowerShell: curl.exe -X POST http://localhost:8000/predict -H "Content-Type: application/json" -d "@cliente.json"
 ```
 
 ```json
@@ -438,83 +266,320 @@ curl -X POST http://localhost:8000/predict -H "Content-Type: application/json" -
   "probability": 0.6105,
   "risk_level": "HIGH",
   "model_version": "1",
-  "request_id": "c2aaa8bb-b9ec-45ee-ac94-b3fbf9a5b9ae"
+  "request_id": "830caf3c-edd3-43d8-99c0-881f7638bd1f"
 }
 ```
-
-## El contrato de la API
-
-**`GET /health`**: dice si el servicio está operativo y qué versión del modelo tiene
-cargada. Responde `ok` si el modelo se cargó, o `degraded` si no.
-
-**`POST /predict`**: recibe las características de un cliente y devuelve:
 
 | Campo | Qué es |
 |---|---|
 | `prediction` | `CHURN` o `NO_CHURN` (corte en probabilidad 0.5) |
 | `probability` | Probabilidad de churn, entre 0 y 1 |
-| `risk_level` | `LOW` (< 0.30), `MEDIUM` (0.30 a 0.60) o `HIGH` (>= 0.60) |
+| `risk_level` | `LOW` (< 0.30), `MEDIUM` (0.30 a 0.60) o `HIGH` (≥ 0.60) |
 | `model_version` | Versión del modelo del Registry que respondió |
-| `request_id` | Identificador único de cada llamada, para trazar |
+| `request_id` | Identificador único de la llamada, para trazar |
 
-Los datos de entrada se validan con Pydantic **antes** de llegar al modelo:
-los campos categóricos solo aceptan los valores que existen en el dataset
-(por ejemplo `Contract` solo acepta `Month-to-month`, `One year` o `Two year`),
-`tenure` y `MonthlyCharges` no pueden ser negativos, y faltar un campo obligatorio
-es error. Una entrada inválida devuelve **422** con el detalle de qué falló.
-`TotalCharges` y `customerID` son opcionales (`customerID` es solo para trazabilidad y
-no influye en la predicción).
+La entrada se valida con Pydantic **antes** de llegar al modelo: los campos
+categóricos solo aceptan los valores que existen en el dataset, `tenure` y
+`MonthlyCharges` no pueden ser negativos, y faltar un campo obligatorio es un
+error. `TotalCharges` y `customerID` son opcionales (`customerID` solo sirve
+para trazabilidad y no influye en la predicción).
 
 | Código | Cuándo |
 |---|---|
 | 200 | Predicción correcta |
-| 422 | Entrada inválida (campo faltante, valor fuera de lista, número negativo, etc.) |
-| 503 | El modelo no está disponible (por ejemplo, credenciales incorrectas al arrancar) |
-| 500 | Falló el pipeline al predecir (error inesperado) |
+| 422 | Entrada inválida (campo faltante, valor fuera de lista, número negativo…) |
+| 503 | El modelo no está disponible |
+| 500 | Falló la inferencia. La respuesta trae un mensaje genérico y el `request_id`; **el detalle técnico queda solo en los logs** |
 
-## Decisiones de diseño
+### `GET /metrics`
 
-- **El modelo sale del Model Registry, no de un archivo.** Así la API queda atada al
-  modelo y al run reales de la etapa 1 (misma trazabilidad), y cambiar de modelo es
-  registrar una versión nueva, sin tocar la imagen.
-- **Se carga una sola vez, al arrancar.** No en cada request: es más rápido y la versión
-  que responde queda fija mientras el servicio esté arriba.
-- **Si el modelo no carga, la API igual levanta.** `/health` pasa a `degraded` y
-  `/predict` responde 503. Preferimos eso a que el contenedor se caiga en bucle sin
-  explicar nada.
-- **`mlflow-skinny` en la imagen.** La API solo es *cliente* de MLflow (habla con
-  DagsHub por HTTPS), así que no hace falta el paquete completo con sus dependencias de
-  servidor. La imagen queda más liviana. Quedó fijado en la misma versión que se usó
-  para entrenar (2.16.2).
-- **Dos archivos de dependencias.** `requirements-api.txt` es lo que va a producción;
-  `requirements-test.txt` le suma pytest, httpx y lo necesario para simular el Registry
-  en local.
-- **Umbrales de riesgo.** 0.30 y 0.60 son una decisión nuestra, alineada con priorizar el
-  recall que justificamos en la etapa 1. Están en `app/risk.py` y tienen tests.
-- **Sin secretos en el repo ni en la imagen.** Todo entra por variables de entorno;
-  `docker-compose.yml` las lee del `.env` local.
+Métricas en formato Prometheus (ver [sección 10](#10-observabilidad-logs-health-y-métricas)).
+No contienen datos de clientes.
 
-## Por si algo no anda
+## 7. Docker y Docker Compose
 
-- **`Docker Desktop - Virtual Machine Platform not enabled`**: en PowerShell como
-  administrador, `Enable-WindowsOptionalFeature -Online -FeatureName VirtualMachinePlatform`
-  y reiniciar. Si Docker pide virtualización, hay que activarla en la BIOS
-  (Intel VT-x / AMD SVM).
-- **`/health` responde `degraded` o `/predict` da 503**: el modelo no se pudo cargar.
-  Mirá el log (`docker compose logs api`): lo más común es un token mal copiado, una
-  `MLFLOW_TRACKING_URI` incorrecta o un `MODEL_NAME` que no existe en el Registry.
-- **`port is already allocated`**: el 8000 está ocupado (por ejemplo por un `uvicorn`
-  que quedó abierto). Cerralo, o cambiá `HOST_PORT` en el `.env`.
-- **Los tests fallan al importar mlflow con un error de SQLAlchemy**: instalaste una
-  SQLAlchemy 2.1. Usá `pip install -r requirements-test.txt`, que la deja en 2.0.x.
-- **Las variables del `.env` no se ven con `uvicorn` a mano**: uvicorn no lee el `.env`;
-  eso lo hace Docker Compose. Para probar sin Docker hay que setear las variables en la
-  terminal (`$env:MLFLOW_TRACKING_URI="..."` en PowerShell, `export ...` en bash).
+`Dockerfile`: imagen `python:3.12-slim`, instala solo `requirements-api.txt`,
+copia `app/` y arranca con `uvicorn`. Recibe dos argumentos de build,
+`GIT_COMMIT` y `DATASET_VERSION`, que quedan expuestos en `/health`.
 
-## Evidencias
+`docker-compose.yml` define tres servicios:
 
-Capturas del flujo completo en `docs/evidencias/`
+| Servicio | Imagen | Puerto en el host |
+|---|---|---|
+| `api` | `${API_IMAGE}` (o se construye local) | `8000` (`HOST_PORT`) |
+| `prometheus` | `prom/prometheus:v2.55.1` | `127.0.0.1:9090` (solo local) |
+| `grafana` | `grafana/grafana-oss:11.3.0` | `127.0.0.1:3000` (solo local) |
 
-## Entrega
+### Variables de entorno
 
-La versión evaluada de esta etapa está marcada con el tag `entrega-2`.
+Se leen de un archivo `.env` (plantilla: `.env.example`). El `.env` está en
+`.gitignore` y en `.dockerignore`: **nunca se sube al repo ni entra a la imagen**.
+
+| Variable | Qué es |
+|---|---|
+| `MLFLOW_TRACKING_URI` | URL del MLflow de DagsHub (`https://dagshub.com/<usuario>/<repo>.mlflow`) |
+| `MLFLOW_TRACKING_USERNAME` | Usuario de DagsHub |
+| `MLFLOW_TRACKING_PASSWORD` | Token de DagsHub (no la contraseña) |
+| `MODEL_NAME` | `customer-churn-classifier` |
+| `MODEL_VERSION` | Versión a cargar. Vacío = la última. **En un despliegue conviene fijarla.** |
+| `HOST_PORT` | Puerto de la API en el host (por defecto 8000) |
+| `API_IMAGE` | Imagen a usar. En el servidor: `ghcr.io/nicolasgolmos/laboratorio_mineria_de_datos:<tag>` |
+| `LOG_LEVEL` | `DEBUG`, `INFO` (por defecto), `WARNING` o `ERROR` |
+| `GRAFANA_ADMIN_PASSWORD` | Contraseña de `admin` en Grafana. **Obligatoria.** |
+
+### Levantar todo en local
+
+```bash
+cp .env.example .env            # PowerShell: copy .env.example .env  (y completar los valores)
+docker compose up -d --build
+docker compose ps
+curl http://localhost:8000/health
+```
+
+Cuando el modelo carga bien, el log muestra `model_loaded` y la API queda
+`healthy`. Para apagar: `docker compose down`. En local el build no recibe el
+hash del commit ni el del dataset salvo que se pase `GIT_COMMIT`; las imágenes
+construidas por el CI sí los traen.
+
+## 8. CI/CD con GitHub Actions y GHCR
+
+Workflow: `.github/workflows/ci-cd.yml`.
+
+| Evento | Qué hace |
+|---|---|
+| Pull request a `main` | `test` y `docker` (construye la imagen, **no publica**) |
+| Push a `main` | `test` → `docker` (construye y **publica**) |
+| Push de un tag `v*` | lo anterior + `release` (crea la release en GitHub) |
+
+Los tres jobs:
+
+1. **`test`**: checkout → Python 3.12 → instala dependencias → `dvc pull` del dataset con secretos → `pytest`.
+2. **`docker`** (`needs: test`, así que los tests son una compuerta): calcula `GIT_COMMIT` y `DATASET_VERSION` (el md5 del `.dvc`), construye con Buildx y, si no es un PR, publica en GHCR.
+3. **`release`** (solo en tags `v*`): `gh release create` con notas generadas.
+
+**Imagen:** `ghcr.io/nicolasgolmos/laboratorio_mineria_de_datos`
+
+| Tag | Cuándo se publica | Para qué |
+|---|---|---|
+| `sha-<7 caracteres>` | siempre que se publica | identifica el commit exacto |
+| `1.0.0` y `1.0` | al empujar el tag `v1.0.0` | versión explícita |
+| `latest` | en `main` y en tags de versión | comodidad (no usar en producción) |
+
+Para desplegar se usa un **tag explícito** (`sha-…` o `1.0.0`), no `latest`.
+El paquete es público: se puede bajar sin login.
+
+**Secretos del repositorio** (Settings → Secrets and variables → Actions):
+`DAGSHUB_USER` y `DAGSHUB_TOKEN`, usados solo para el `dvc pull` del CI. El
+publicado en GHCR usa el `GITHUB_TOKEN` automático.
+
+**Flujo de trabajo:** cada cambio va en una rama, entra por Pull Request, el CI
+tiene que estar en verde y recién ahí se mergea a `main`.
+
+**Publicar una versión:**
+
+```bash
+git tag v1.0.0
+git push origin v1.0.0
+```
+
+## 9. Despliegue en un servidor Linux
+
+Se probó en una VM de **Azure** (Standard B2ls v2: 2 vCPU, 4 GiB de RAM, Ubuntu
+Server 24.04 LTS) con **Docker Engine + Compose** (sin Kubernetes). La imagen no se
+construye en el servidor: se descarga de GHCR.
+
+Guía completa, paso a paso (instalar Docker, configurar el `.env`, login a GHCR si
+el paquete fuese privado, firewall): **[`docs/despliegue.md`](docs/despliegue.md)**.
+
+Resumen de la primera vez:
+
+```bash
+git clone https://github.com/NicolasGOlmos/Laboratorio_Mineria_De_Datos.git churn && cd churn
+cp .env.example .env && nano .env && chmod 600 .env
+docker compose pull
+docker compose up -d --no-build
+docker compose ps
+curl http://localhost:8000/health
+```
+
+**Actualizar a una versión nueva:** cambiar el tag de `API_IMAGE` en el `.env` y
+```bash
+docker compose pull && docker compose up -d --no-build
+```
+y confirmar en `/health` que `git_commit` es el esperado. **Rollback:** volver al tag anterior.
+
+Operación diaria (`ps`, `logs`, `down`, `restart`, cómo detectar problemas):
+**[`docs/runbook.md`](docs/runbook.md)**.
+
+## 10. Observabilidad: logs, health y métricas
+
+Detalle y consultas: **[`docs/observabilidad.md`](docs/observabilidad.md)**.
+
+**Logs JSON con `request_id`.** Una línea por evento, en la salida estándar
+(`docker compose logs api`). Cada request recibe un `request_id` (el que mande
+el cliente en `X-Request-ID`, validado, o uno nuevo) que vuelve en el header de
+la respuesta, en el body de `/predict` y en todos sus logs. Eventos:
+`request_started`, `inference`, `request_finished`, `model_loaded`,
+`model_load_failed`, `model_unavailable`, `inference_failed`. **No se
+registran datos del cliente.** Los sondeos a `/health` y `/metrics` van a nivel DEBUG
+para no tapar lo importante.
+
+**Health.** `/health` (200 / 503) alimenta el healthcheck de Docker.
+
+**Métricas con Prometheus + Grafana.** `/metrics` expone tráfico por ruta y
+código, latencia (histograma), predicciones por clase y riesgo, tiempo de
+inferencia, si el modelo está cargado y la versión en producción. Prometheus las
+consulta cada 15 s y Grafana muestra el dashboard **"Churn API - operacion"**.
+Los puertos de Prometheus y Grafana solo escuchan en `127.0.0.1`: en el
+servidor se acceden por túnel SSH.
+
+### Cómo detectar los tres problemas
+
+| Problema | Cómo se ve |
+|---|---|
+| **Servicio caído** | `docker compose ps` (`unhealthy`/`Exited`); `up{job="churn-api"} == 0` en Prometheus; alerta **ApiCaida**; panel "API" en rojo |
+| **Modelo no cargado** | `/health` en 503; `churn_model_loaded == 0`; alerta **ModeloNoCargado** |
+| **Errores HTTP** | Panel "Requests por código HTTP" y "% errores 5xx"; alerta **ErroresServidorAltos** (> 5 % por 5 min); en logs `grep request_finished \| grep -E '"status_code": (4\|5)[0-9]{2}'` |
+| **Latencia** | Panel "Latencia de /predict (p50/p95/p99)"; alerta **LatenciaPredictAlta** (p95 > 500 ms por 5 min); header `X-Process-Time-Ms`; `latency_ms` en los logs |
+
+Las alertas se ven en Prometheus (`/alerts`); no hay Alertmanager, así que no
+envían mensajes.
+
+## 11. Monitoreo de drift
+
+Con **Evidently** se compara el dataset histórico (referencia) contra lotes
+actuales, variable por variable. Es un análisis aparte del monitoreo del
+servicio: aquel mira la salud de la API, este la de los **datos** que entran al
+modelo. Análisis completo, con interpretación y acción recomendada:
+**[`docs/drift.md`](docs/drift.md)**.
+
+```bash
+pip install -r requirements-drift.txt
+python monitoring/drift/drift_report.py
+```
+
+Genera en `reports/drift/` tres reportes HTML y un resumen.
+
+| Lote | Columnas con drift | Drift del dataset |
+|---|---|---|
+| Control (histórico apartado, sin cambios) | 0 de 19 | no |
+| **Producción real** (`customer_churn_current.csv`) | **10 de 19 (52.6 %)** | **sí**, por poco (umbral 50 %) |
+| Simulado (cambios controlados) | 4 de 19 | no |
+
+**Lectura técnica resumida.** En el lote real, `MonthlyCharges` (media 67.71 →
+80.30) y `tenure` (35.3 → 26.2 meses) derivan, y la proporción de clientes sin
+internet baja de 22.6 % a 11.4 %, lo que se refleja a la vez en `InternetService`
+y en los seis servicios adicionales: **diez columnas, pero tres causas**. El
+control (sin falsas alarmas) y el lote simulado (detecta justo lo modificado)
+validan al detector.
+
+**Acción razonada, sin reentrenamiento automático:** mantener el modelo en
+producción, confirmar con quien provee los datos que el cambio es real, medir el
+efecto en la mezcla de riesgo (panel de Grafana) y evaluar el recall de Churn
+cuando haya etiquetas. Se reentrena solo si el recall cae de forma sostenida, y
+con toda la trazabilidad (nueva versión de datos en DVC, nuevo run en MLflow,
+nueva versión en el Registry, despliegue por el CI/CD y `MODEL_VERSION` fijo).
+
+## 12. Trazabilidad de punta a punta
+
+Dada una predicción, se puede reconstruir todo lo que la produjo:
+
+| Dato | Dónde | Lleva a… |
+|---|---|---|
+| `request_id` | respuesta, header y logs | los eventos de esa llamada |
+| `model_version` | respuesta de `/predict` y `/health` | la versión en el Model Registry |
+| `run_id` | `/health` | el run de MLflow: parámetros, métricas y split |
+| `git_commit` | `/health` | el código exacto (commit) |
+| `dataset_version` | `/health` | el md5 del dataset en DVC |
+| tag de la imagen (`sha-…`, `1.0.0`) | GHCR | el commit que la construyó |
+
+El modelo del Registry tiene el tag `source_run_id`, el dataset está versionado
+en DVC y los hitos están marcados con tags de Git (`entrega-1`, `entrega-2`,
+`entrega-final`, `v1.0.0`).
+
+## 13. Decisiones de diseño
+
+- **El modelo sale del Model Registry, no de un archivo**, así la API queda atada
+  al modelo y al run reales; cambiar de modelo es registrar otra versión.
+- **Se carga una sola vez, al arrancar**: la versión que responde queda fija
+  mientras el servicio esté arriba.
+- **Si el modelo no carga, la API igual levanta** y lo declara: `/health` en 503
+  y healthcheck en `unhealthy`, en lugar de caerse en bucle sin explicar nada.
+- **No se exponen errores internos**: el detalle de una excepción va a los logs,
+  al cliente le llega un mensaje controlado con el `request_id`.
+- **`mlflow-skinny` en la imagen**: la API solo es cliente de MLflow.
+- **Tres archivos de dependencias** (`api`, `test`, `drift`), para que la imagen
+  de producción lleve lo mínimo.
+- **Umbrales de riesgo** 0.30 y 0.60 (`app/risk.py`), alineados con priorizar el
+  recall. El corte de la clase queda en 0.5 (el de `.predict()` por defecto).
+- **Etiquetas de métricas por plantilla de ruta**, nunca con la URL cruda ni con
+  datos del cliente.
+- **Sin secretos en el repo ni en la imagen**: todo entra por variables de entorno
+  o por secretos de GitHub.
+- **Versiones de imagen y de modelo explícitas** en el servidor, para poder
+  reproducir y volver atrás.
+
+## 14. Limitaciones conocidas
+
+- **Si DagsHub no está disponible al arrancar**, la API queda degradada hasta
+  que se reinicie el servicio (el modelo se carga una sola vez).
+- **Un único contenedor y un único servidor**: sin balanceo ni alta disponibilidad.
+- **Sin HTTPS ni autenticación en la API**: el acceso se limita con el firewall
+  de la nube. `/metrics` está en el mismo puerto público que la API.
+- **El contenedor corre como root** (no se definió un usuario no privilegiado), y
+  pertenecer al grupo `docker` en el servidor equivale a ser administrador.
+- **Sin Alertmanager**: las alertas se ven en Prometheus pero no notifican.
+- **Retención de 7 días** de métricas, en un volumen local.
+- **El drift se analiza a mano** y sobre un lote provisto: la API no guarda las
+  entradas de `/predict` (a propósito, para no registrar datos personales). El
+  drift no equivale a pérdida de calidad: eso requiere etiquetas reales.
+- El umbral de decisión (0.5) y los de riesgo son una decisión de negocio y no se
+  calibraron con costos reales.
+
+## 15. Por si algo no anda
+
+- **`ModuleNotFoundError: No module named 'src'`**: corré los módulos desde la
+  raíz con `python -m`.
+- **`pytest` falla con `FileNotFoundError ... customer_churn_historical.csv`**: falta `dvc pull`.
+- **`dvc pull` falla con `cannot import name '_DIR_MARK'`**: `pathspec` es muy
+  nuevo; `requirements.txt` fija `pathspec==0.11.2`.
+- **`pip install` falla compilando `pyarrow`**: estás en Python 3.14; usá 3.11–3.13.
+- **Los tests fallan al importar mlflow con un error de SQLAlchemy**: tenés
+  SQLAlchemy 2.1; `requirements-test.txt` la deja en 2.0.x.
+- **`MlflowException: Unable to find a logged model...`**: versión de MLflow; tiene
+  que ser `2.16.2`, no 3.x (hay que volver a entrenar).
+- **Las variables de MLflow "se olvidan"**: no persisten entre terminales. `uvicorn`
+  tampoco lee el `.env` (eso lo hace Docker Compose).
+- **`/health` da 503 o `/predict` da 503**: el modelo no cargó. Mirar
+  `docker compose logs api | grep model_load_failed`: token mal copiado, URI
+  incorrecta, modelo inexistente o falta de salida a internet.
+- **`port is already allocated`**: el 8000 está ocupado (un `uvicorn` abierto u otro
+  contenedor). Cerrarlo o cambiar `HOST_PORT`.
+- **`docker compose` falla con `GRAFANA_ADMIN_PASSWORD`**: es obligatoria; definirla en el `.env`.
+- **Docker Desktop: `Virtual Machine Platform not enabled`**: activarla (PowerShell
+  como administrador: `Enable-WindowsOptionalFeature -Online -FeatureName VirtualMachinePlatform`)
+  y reiniciar; si pide virtualización, activarla en la BIOS.
+- **Prometheus muestra el target `churn-api` en DOWN**: la imagen de la API es
+  anterior a `/metrics`; usar un tag nuevo en `API_IMAGE`.
+
+## 16. Evidencias, documentación y entregas
+
+**Evidencias:** capturas en [`docs/evidencias/`](docs/evidencias/).
+
+**Documentación:**
+
+| Documento | Contenido |
+|---|---|
+| [`docs/despliegue.md`](docs/despliegue.md) | Instalación y despliegue en el servidor Linux, actualización y rollback |
+| [`docs/runbook.md`](docs/runbook.md) | Comandos de operación y detección de problemas |
+| [`docs/observabilidad.md`](docs/observabilidad.md) | Logs, health, métricas, dashboards y alertas |
+| [`docs/drift.md`](docs/drift.md) | Análisis de drift con Evidently, interpretación y acción |
+
+**Entregas:**
+
+| Tag | Qué contiene |
+|---|---|
+| `entrega-1` | EDA, pipeline, modelos, DVC y MLflow |
+| `entrega-2` | API, tests, Docker y Compose |
+| `entrega-final` | Todo lo anterior + CI/CD, GHCR, despliegue, observabilidad, drift y runbook |
+| `v1.0.0` | Release del servicio, con imagen `1.0.0` en GHCR |
