@@ -19,3 +19,6 @@ mlflow-skinny==2.16.2
 scikit-learn==1.5.2
 pandas>=2.2,<3
 numpy>=1.26,<2.1
+
+# Metricas para Prometheus (GET /metrics).
+prometheus-client==0.21.0
