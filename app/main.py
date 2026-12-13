@@ -5,6 +5,8 @@ Endpoints:
   GET  /health   -> confirma que el servicio esta operativo y que
                      version de modelo tiene cargada (y de que commit,
                      run y dataset viene).
+  GET  /metrics  -> metricas en formato Prometheus (trafico, errores,
+                     latencia, predicciones, estado del modelo).
   POST /predict  -> recibe las caracteristicas de UN cliente, corre
                      el pipeline completo (preprocesamiento + modelo)
                      y devuelve prediccion + probabilidad + nivel de
@@ -29,8 +31,10 @@ from uuid import uuid4
 
 import pandas as pd
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response
+from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
 
+from app import metrics
 from app.logging_config import configurar_logging
 from app.model_loader import ModeloCargado, ModeloNoDisponibleError, cargar_modelo
 from app.risk import calcular_risk_level
@@ -72,6 +76,14 @@ async def lifespan(app: FastAPI):
                 **_metadata_de_build(),
             },
         )
+        metadata = _metadata_de_build()
+        metrics.registrar_modelo_cargado(
+            estado["modelo"].model_name,
+            estado["modelo"].model_version,
+            estado["modelo"].run_id,
+            metadata["git_commit"],
+            metadata["dataset_version"],
+        )
     except ModeloNoDisponibleError as exc:
         # No tiramos la aplicacion abajo: preferimos que arranque en
         # un estado "degradado" y que /health lo refleje, en vez de
@@ -79,6 +91,7 @@ async def lifespan(app: FastAPI):
         # loop sin dar ninguna pista de que paso.
         logger.error("model_load_failed", extra={"error": str(exc)})
         estado["modelo"] = None
+        metrics.MODEL_INFO.clear()
     yield
     estado["modelo"] = None
 
@@ -91,6 +104,12 @@ app = FastAPI(
 )
 
 
+def _plantilla_de_ruta(request: Request) -> str:
+    """Ruta con la que se etiquetan las metricas: la plantilla ("/predict"), no la URL cruda."""
+    ruta = request.scope.get("route")
+    return getattr(ruta, "path", None) or "unmatched"
+
+
 @app.middleware("http")
 async def trazar_request(request: Request, call_next):
     """Asigna request_id, mide la latencia y deja log de inicio y fin de cada request."""
@@ -99,10 +118,11 @@ async def trazar_request(request: Request, call_next):
         request_id = str(uuid4())
     request.state.request_id = request_id
 
-    # /health lo consulta el healthcheck de Docker cada pocos segundos:
-    # lo mandamos a DEBUG para que no tape los eventos que importan.
-    es_health = request.url.path == "/health"
-    nivel_normal = logging.DEBUG if es_health else logging.INFO
+    # /health lo consulta el healthcheck de Docker y /metrics lo consulta
+    # Prometheus cada pocos segundos: los mandamos a DEBUG para que no
+    # tapen los eventos que importan.
+    es_sondeo = request.url.path in ("/health", "/metrics")
+    nivel_normal = logging.DEBUG if es_sondeo else logging.INFO
     base = {"request_id": request_id, "method": request.method, "path": request.url.path}
 
     inicio = time.perf_counter()
@@ -123,6 +143,10 @@ async def trazar_request(request: Request, call_next):
     latencia_ms = round((time.perf_counter() - inicio) * 1000, 2)
     response.headers["X-Request-ID"] = request_id
     response.headers["X-Process-Time-Ms"] = str(latencia_ms)
+
+    ruta = _plantilla_de_ruta(request)
+    metrics.HTTP_REQUESTS.labels(request.method, ruta, str(response.status_code)).inc()
+    metrics.HTTP_LATENCY.labels(request.method, ruta).observe(latencia_ms / 1000)
 
     if response.status_code >= 500:
         nivel = logging.ERROR
@@ -169,6 +193,15 @@ def health():
     )
 
 
+@app.get("/metrics", include_in_schema=False)
+def metricas():
+    """Metricas para Prometheus. No contienen datos de clientes."""
+    # El estado del modelo se calcula al momento de la consulta, asi siempre
+    # refleja la realidad actual (aunque el modelo se haya reemplazado).
+    metrics.MODEL_LOADED.set(1 if estado["modelo"] is not None else 0)
+    return Response(generate_latest(), media_type=CONTENT_TYPE_LATEST)
+
+
 @app.post("/predict", response_model=PredictResponse)
 def predict(request: Request, cliente: ClientePredictRequest):
     request_id = request.state.request_id
@@ -201,9 +234,11 @@ def predict(request: Request, cliente: ClientePredictRequest):
             detail={"message": "Error interno al ejecutar la inferencia.", "request_id": request_id},
         ) from exc
     inferencia_ms = round((time.perf_counter() - inicio) * 1000, 2)
+    metrics.INFERENCE_LATENCY.observe(inferencia_ms / 1000)
 
     prediccion = "CHURN" if probabilidad >= 0.5 else "NO_CHURN"
     nivel_riesgo = calcular_risk_level(probabilidad)
+    metrics.PREDICTIONS.labels(prediccion, nivel_riesgo).inc()
 
     # Ojo: NO se loguean los datos del cliente (son datos personales);
     # solo el resultado y lo necesario para trazar la solicitud.

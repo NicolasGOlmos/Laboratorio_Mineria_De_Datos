@@ -1,0 +1,44 @@
+# Reglas de alerta. Sin Alertmanager configurado, las alertas se ven en la
+# interfaz de Prometheus (Alerts) y en Grafana; no mandan mails ni mensajes.
+groups:
+  - name: churn-api
+    rules:
+      - alert: ApiCaida
+        expr: up{job="churn-api"} == 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "La API no responde a Prometheus"
+          description: "El target churn-api lleva mas de 1 minuto sin responder en /metrics (servicio caido o inaccesible)."
+
+      - alert: ModeloNoCargado
+        expr: churn_model_loaded == 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "La API esta degradada: no tiene modelo cargado"
+          description: "/health devuelve 503 y /predict no puede responder. Ver logs (model_load_failed) y reiniciar."
+
+      - alert: ErroresServidorAltos
+        expr: |
+          sum(rate(http_requests_total{status=~"5.."}[5m]))
+            / sum(rate(http_requests_total[5m])) > 0.05
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Mas del 5% de las respuestas son errores 5xx"
+          description: "Buscar los request_id fallidos en los logs de la API."
+
+      - alert: LatenciaPredictAlta
+        expr: |
+          histogram_quantile(0.95,
+            sum by (le) (rate(http_request_duration_seconds_bucket{path="/predict"}[5m]))) > 0.5
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "p95 de /predict por encima de 500 ms"
+          description: "La latencia sostenida de /predict supera el umbral. Revisar recursos de la VM y el evento inference_ms en los logs."

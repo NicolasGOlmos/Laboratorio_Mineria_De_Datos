@@ -66,6 +66,24 @@ Cada respuesta incluye el header `X-Process-Time-Ms`, y cada
 El tiempo propio del modelo se registra en el evento `inference`
 (`inference_ms`).
 
+## Monitoreo con Prometheus y Grafana
+
+Ademas de los logs, la API expone metricas en `/metrics`; Prometheus las
+guarda y Grafana las grafica (detalle en `docs/observabilidad.md`).
+
+| Que mirar | Donde |
+|---|---|
+| Dashboard "Churn API - operacion" | Grafana, `http://localhost:3000` (por tunel SSH en el servidor) |
+| Alertas activas | Prometheus, `http://localhost:9090/alerts` |
+| Estado del scrape de la API | Prometheus, `http://localhost:9090/targets` (debe decir UP) |
+
+Consultas utiles en Prometheus (pestana Graph):
+
+- Servicio caido: `up{job="churn-api"}` (0 = caido).
+- Modelo cargado: `churn_model_loaded` (0 = degradado).
+- Errores 5xx en %: `100 * sum(rate(http_requests_total{status=~"5.."}[5m])) / sum(rate(http_requests_total[5m]))`
+- Latencia p95 de `/predict`: `histogram_quantile(0.95, sum by (le) (rate(http_request_duration_seconds_bucket{path="/predict"}[5m])))`
+
 ## Trazabilidad de una peticion
 
 El `request_id` viaja en el header `X-Request-ID` de la respuesta, en
