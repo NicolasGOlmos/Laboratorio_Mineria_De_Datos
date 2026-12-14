@@ -103,7 +103,7 @@ Cosas a tener en cuenta del histórico:
 
 ## 4. Modelos, entrenamiento y MLflow/DagsHub
 
-Requisitos: Python 3.11, 3.12 o 3.13 (no 3.14: `pyarrow` todavía no tiene binarios), Git y Docker.
+Requisitos: **Python 3.12** (también sirve 3.11), Git y Docker. No uses 3.13 ni 3.14: `numpy==2.0.2` no tiene binarios para esas versiones, intenta compilarse desde el código fuente y falla.
 
 ### Preparar el entorno y traer los datos
 
@@ -543,7 +543,7 @@ en DVC y los hitos están marcados con tags de Git (`entrega-1`, `entrega-2`,
 - **`pytest` falla con `FileNotFoundError ... customer_churn_historical.csv`**: falta `dvc pull`.
 - **`dvc pull` falla con `cannot import name '_DIR_MARK'`**: `pathspec` es muy
   nuevo; `requirements.txt` fija `pathspec==0.11.2`.
-- **`pip install` falla compilando `pyarrow`**: estás en Python 3.14; usá 3.11–3.13.
+- **`pip install` falla compilando `numpy` (o `pyarrow`)**: tu Python es 3.13 o 3.14. Creá el entorno con 3.12: `py -3.12 -m venv .venv` (Windows) o `python3.12 -m venv .venv` (Linux/macOS).
 - **Los tests fallan al importar mlflow con un error de SQLAlchemy**: tenés
   SQLAlchemy 2.1; `requirements-test.txt` la deja en 2.0.x.
 - **`MlflowException: Unable to find a logged model...`**: versión de MLflow; tiene
@@ -564,7 +564,25 @@ en DVC y los hitos están marcados con tags de Git (`entrega-1`, `entrega-2`,
 
 ## 16. Evidencias, documentación y entregas
 
-**Evidencias:** capturas en [`docs/evidencias/`](docs/evidencias/).
+**Evidencias** (en [`docs/evidencias/`](docs/evidencias/)):
+
+| Captura | Qué demuestra |
+|---|---|
+| [`release-v1.0.0.png`](docs/evidencias/release-v1.0.0.png) | Release `v1.0.0` generado por el workflow |
+| [`ghcr-tags.png`](docs/evidencias/ghcr-tags.png) | Imagen publicada en GHCR con tags `1.0.0`, `1.0`, `latest` y `sha-…` |
+| [`cargado-desde-ghcr.png`](docs/evidencias/cargado-desde-ghcr.png) | API corriendo con la imagen descargada desde GHCR |
+| [`despliegue-linux.png`](docs/evidencias/despliegue-linux.png) | Servicio corriendo en la VM Linux con `docker compose ps` |
+| [`prediccion-desde-vm.png`](docs/evidencias/prediccion-desde-vm.png) | `/predict` ejecutado desde la VM |
+| [`prueba-usuario-externo.png`](docs/evidencias/prueba-usuario-externo.png) | Acceso a la API desde fuera de la VM |
+| [`caso-sano.png`](docs/evidencias/caso-sano.png) | `/health` con el modelo cargado (200) |
+| [`degradado.png`](docs/evidencias/degradado.png) | `/health` con el modelo no disponible (503) |
+| [`monitoreo-server.png`](docs/evidencias/monitoreo-server.png) | Monitoreo del servidor |
+| [`prometheus-up.png`](docs/evidencias/prometheus-up.png) | Target de la API en UP en Prometheus |
+| [`grafana-tablero-local.png`](docs/evidencias/grafana-tablero-local.png) | Dashboard de Grafana en el stack local |
+| [`grafana-tablero-vm.png`](docs/evidencias/grafana-tablero-vm.png) | Dashboard de Grafana sobre la VM |
+| [`alerta-api-caida-1.png`](docs/evidencias/alerta-api-caida-1.png), [`alerta-api-caida-2.png`](docs/evidencias/alerta-api-caida-2.png) | Alerta `ApiCaida` al caer el servicio |
+
+La carpeta también conserva las capturas de la Entrega 2 (tests, Docker, `/health`, `/predict`, reproducibilidad).
 
 **Documentación:**
 
